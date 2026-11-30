@@ -6,6 +6,9 @@
 //  - è instabile in modalità continua, quindi si usa una frase per sessione con riavvio automatico
 //    (tra una frase e l'altra qualche parola può andare persa);
 //  - il testo è approssimativo: la fonte affidabile resta il file audio.
+//
+// Su Chrome ed Edge per computer la modalità continua funziona: il riconoscimento resta acceso tra una
+// frase e l'altra, così non si perdono le parole dette durante i riavvii.
 
 import { isIOS, isStandalone } from './env.js';
 
@@ -20,6 +23,12 @@ export function transcriptionSupport() {
     return { ok: false, reason: 'Su iPhone la trascrizione in diretta funziona solo aprendo ChiParla in Safari, non dall\'app sulla schermata Home.' };
   }
   return { ok: true };
+}
+
+// Ascolto continuo solo su Chrome/Edge per computer: su iPhone è instabile,
+// su Android ripete più volte le stesse parole
+export function continuousSupported(ua = navigator.userAgent) {
+  return /\b(Chrome|Edg)\/\d/.test(ua) && !/Android|Mobile|iP(hone|ad|od)/.test(ua);
 }
 
 const splitWords = (text) => String(text ?? '').split(/\s+/).filter(Boolean);
@@ -50,9 +59,19 @@ export class LiveTranscriber {
     this.stateAt = Date.now();
     this.quickEnds = 0; // sessioni chiuse subito e senza testo, una dopo l'altra
     this.lang = lang;
+    this.continuous = continuousSupported();
+    this.resetSession();
     this.R = fakeMode() ? FakeRecognition : Recognition();
     if (!this.R) { this.state = 'disabled'; this.reason = 'non supportata'; return; }
     this.createRec();
+  }
+
+  // Ogni sessione del riconoscimento riparte con un elenco di risultati vuoto
+  resetSession() {
+    this.skipWords = 0;      // parole già salvate da saltare (cambio di chi parla a metà frase)
+    this.skipUntil = -1;     // ultimo risultato a cui può riferirsi skipWords (ascolto continuo)
+    this.doneResults = 0;    // risultati definitivi già salvati (ascolto continuo)
+    this.resultsLength = 0;  // quanti risultati conteneva l'ultimo evento
   }
 
   // Un'unica istanza riutilizzata: su iOS ricrearla a ogni frase fa suonare il segnale della dettatura.
@@ -64,14 +83,14 @@ export class LiveTranscriber {
     }
     this.rec = new this.R();
     this.rec.lang = this.lang;
-    this.rec.continuous = false;
+    this.rec.continuous = this.continuous;
     this.rec.interimResults = true;
     this.rec.maxAlternatives = 1;
     this.rec.onstart = () => {
       this.sessionAt = Date.now();
       this.lastEventAt = Date.now();
       this.heard = false;
-      this.skipWords = 0;
+      this.resetSession();
       this.setState('listening');
     };
     this.rec.onspeechstart = () => {
@@ -124,6 +143,7 @@ export class LiveTranscriber {
     this.heard = true;
     // risultati da una sessione partita mentre lo stato diceva altro (es. dopo un riavvio dal watchdog)
     if (this.wanted && !this.active) this.setState('listening');
+    if (this.continuous) { this.handleContinuous(e.results); return; }
     // Il testo di una sessione arriva cumulativo ("buon", "buongiorno a", "buongiorno a tutti"):
     // si lavora sulle parole, saltando quelle già salvate (frase finita o cambio di chi parla)
     const texts = [];
@@ -147,6 +167,32 @@ export class LiveTranscriber {
     this.onInterim?.(fresh);
   }
 
+  // Ascolto continuo: l'elenco contiene tutte le frasi della sessione. Ogni frase si salva appena
+  // diventa definitiva; le successive, ancora provvisorie, restano il testo in corso.
+  handleContinuous(results) {
+    this.resultsLength = results.length;
+    const wordsOf = (r) => splitWords(r[0]?.transcript);
+    let i = this.doneResults;
+    for (; i < results.length && results[i].isFinal; i++) {
+      const words = wordsOf(results[i]);
+      const fresh = words.slice(this.skipWords).join(' ');
+      // Le parole da saltare valgono solo per i risultati presenti al cambio di persona: se la versione
+      // definitiva è più corta di quella provvisoria, non si devono togliere parole alla frase dopo
+      this.skipWords = i < this.skipUntil ? Math.max(0, this.skipWords - words.length) : 0;
+      this.doneResults = i + 1;
+      if (fresh) {
+        this.speechAt ??= Date.now() - 900;
+        this.commit(fresh);
+      }
+    }
+    const open = [];
+    for (; i < results.length; i++) open.push(...wordsOf(results[i]));
+    const fresh = open.slice(this.skipWords).join(' ');
+    if (fresh) this.speechAt ??= Date.now() - 900;
+    this.pending = fresh;
+    this.onInterim?.(fresh);
+  }
+
   commit(text, endMs = Date.now()) {
     // mai prima dell'ultimo cambio di speaker: quel testo è di chi è stato toccato
     const startMs = Math.min(Math.max(this.speechAt ?? this.sessionAt ?? endMs, this.minStartMs ?? 0), endMs);
@@ -165,6 +211,7 @@ export class LiveTranscriber {
       const n = splitWords(this.pending).length;
       this.commit(this.pending, atMs);
       this.skipWords = (this.skipWords ?? 0) + n;
+      this.skipUntil = this.resultsLength - 1;
     }
     this.speechAt = null;
     this.minStartMs = atMs;
@@ -207,7 +254,9 @@ export class LiveTranscriber {
     const quick = !this.heard && Date.now() - (this.beganAt ?? 0) < 1500;
     this.quickEnds = quick ? this.quickEnds + 1 : 0;
     if (this.quickEnds === 10) this.createRec();
-    const delay = retryLater ? 10000 : this.quickEnds > 2 ? Math.min(8000, 250 * 2 ** (this.quickEnds - 2)) : 250;
+    // Con l'ascolto continuo le sessioni finiscono di rado (silenzio lungo, limite del servizio): si riparte subito
+    const restart = this.continuous ? 0 : 250;
+    const delay = retryLater ? 10000 : this.quickEnds > 2 ? Math.min(8000, 250 * 2 ** (this.quickEnds - 2)) : restart;
     clearTimeout(this.retryTimer);
     this.retryTimer = setTimeout(() => this.begin(), delay);
   }
@@ -268,15 +317,22 @@ class FakeRecognition {
     if (this.running) throw new DOMException('già avviato', 'InvalidStateError');
     this.running = true;
     this.timers.push(setTimeout(() => this.onstart?.(), 30));
-    const words = `questa è la frase di prova numero ${++FakeRecognition.count}`.split(' ');
+    const phrase = () => `questa è la frase di prova numero ${++FakeRecognition.count}`.split(' ');
+    const done = []; // in modalità continua le frasi già finite restano nell'elenco, come in Chrome
+    let words = phrase();
     let i = 0;
     const tick = () => {
       if (!this.running) return;
       i += 1;
       const r = [{ transcript: words.slice(0, i).join(' '), confidence: 0.9 }];
       r.isFinal = i >= words.length;
-      this.onresult?.({ resultIndex: 0, results: [r] });
-      if (r.isFinal) {
+      this.onresult?.({ resultIndex: done.length, results: [...done, r] });
+      if (r.isFinal && this.continuous) {
+        done.push(r);
+        words = phrase();
+        i = 0;
+        this.timers.push(setTimeout(tick, 600));
+      } else if (r.isFinal) {
         this.running = false;
         this.timers.push(setTimeout(() => this.onend?.(), 30));
       } else {
