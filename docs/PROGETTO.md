@@ -328,7 +328,7 @@ segmenti: Marco 0→102 · Giulia 102→195 · Luca 195→307 · Marco 307→400
 - differenza non spiegabile → avviso e strumento «Sposta tempi».
 
 **Trascrizione in diretta** (`transcriber.js`, facoltativa, solo in Safari):
-1. il riconoscimento vocale del browser (`webkitSpeechRecognition`, motore della dettatura di iOS) lavora in parallelo alla registrazione, una frase alla volta (`continuous = false`, `interimResults = true`) con riavvio immediato: su iOS è più stabile della modalità continua;
+1. il riconoscimento vocale del browser (`webkitSpeechRecognition`, motore della dettatura di iOS) lavora in parallelo alla registrazione, una frase alla volta (`continuous = false`, `interimResults = true`) con riavvio immediato; su Chrome/Edge per computer invece resta in ascolto continuo (`continuous = true`) e salva ogni frase appena diventa definitiva. Una frase alla volta: su iOS è più stabile della modalità continua;
 2. il testo provvisorio compare nel riquadro «Testo in diretta»; ogni frase definitiva diventa un evento `speech` salvato subito, con inizio stimato (primo segnale di parlato o primo risultato meno ~1 s) e fine;
 3. ogni frase va a chi aveva la parola **a metà frase** (`transcriptItems`); il testo di un intervento è l'unione delle sue frasi (`segmentTexts`);
 4. robustezza: un'unica istanza riutilizzata (su iOS ricrearla fa suonare il segnale della dettatura), sblocco dopo 20 s senza segnali, pausa in background e ripresa al ritorno o al primo tocco su un nome, spegnimento automatico se il microfono della registrazione si sospende mentre la trascrizione è attiva;
